@@ -290,7 +290,7 @@ type S3ReadBuffer struct {
 	lock        sync.Mutex
 	abort       bool
 	downloadErr error
-	readPending bool
+	readPending atomic.Bool
 }
 
 func (b *S3ReadBuffer) Init(fc *FileCache, offset uint64, buf []byte) *S3ReadBuffer {
@@ -374,7 +374,7 @@ func (b *S3ReadBuffer) tryDownload() (err error, retry bool) {
 			return err, true
 		}
 
-		if !b.readPending {
+		if !b.readPending.Load() {
 			b.lock.Unlock()
 			runtime.Gosched()
 			b.lock.Lock()
@@ -421,7 +421,7 @@ func (b *S3ReadBuffer) download() {
 }
 
 func (b *S3ReadBuffer) Read(offset int, p []byte) (n int, err error) {
-	b.readPending = true
+	b.readPending.Store(true)
 	wantToRead := len(p)
 	if b.size-offset < wantToRead {
 		fuseLog.Debugf("Changing want. old: %d, new %d\n", wantToRead, b.size)
