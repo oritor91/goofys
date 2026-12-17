@@ -37,26 +37,53 @@ func fakeS3(t *testing.T, size uint64) *httptest.Server {
 }
 
 func resetFileCacheGlobals(t *testing.T, chunkSize, minChunks, maxChunksCap, perFile uint32) {
-	oldSize, oldMin, oldMax, oldPer := RcChunkSize, RcMinChunks, RcMaxChunks, RcChunksPerFile
-	RcChunkSize, RcMinChunks, RcMaxChunks, RcChunksPerFile = chunkSize, minChunks, maxChunksCap, perFile
+	oldSize, oldMin, oldMax, oldPer, oldAhead := RcChunkSize, RcMinChunks, RcMaxChunks, RcChunksPerFile, RcReadAheadCount
+	RcChunkSize, RcMinChunks, RcMaxChunks, RcChunksPerFile, RcReadAheadCount = chunkSize, minChunks, maxChunksCap, perFile, 1
+	clearFileCache()
+	t.Cleanup(func() {
+		clearFileCache() // stop leftover (read-ahead) downloads before restoring globals they read
+		RcChunkSize, RcMinChunks, RcMaxChunks, RcChunksPerFile, RcReadAheadCount = oldSize, oldMin, oldMax, oldPer, oldAhead
+		clearFileCache()
+	})
+}
+
+// clearFileCache empties the global cache, aborting and waiting for the
+// downloads of the chunks it held.
+func clearFileCache() {
+	cacheMu.Lock()
+	old := buffers
 	buffers = make(map[string]*S3ReadBuffer)
 	lru = list.New()
 	maxChunks, desiredMaxChunks = RcMinChunks, RcMinChunks
-	t.Cleanup(func() {
-		RcChunkSize, RcMinChunks, RcMaxChunks, RcChunksPerFile = oldSize, oldMin, oldMax, oldPer
-	})
+	cacheMu.Unlock()
+	for _, b := range old {
+		<-b.ready
+		b.freeBuffer()
+	}
 }
 
 // Several handles on the same file share chunks through the global cache, but
 // fh.mu only serializes reads per handle. Concurrent misses on the same chunk
 // used to panic in pushToLru (MoveToFront on a nil lruElem).
 func TestFileCacheConcurrentHandlesSameFile(t *testing.T) {
+	// cache big enough that nothing is evicted: isolates the miss/insert race
+	concurrentReads(t, 128, 128, 128)
+}
+
+// Same, with a cache much smaller than the file so getBuffer evictions race
+// with reads. Each open adds 8 to desiredMaxChunks (2+8*8=66); each Release
+// takes 15, so the 4th Release shrinks maxChunks to 6 and evicts while the
+// handles doing more passes are still reading.
+func TestFileCacheConcurrentHandlesEviction(t *testing.T) {
+	concurrentReads(t, 2, 8, 15)
+}
+
+func concurrentReads(t *testing.T, minChunks, maxChunksCap, perFile uint32) {
 	const chunk = 16 * 1024
 	const nChunks = 64
 	const size = uint64(chunk * nChunks)
 	const handles = 8
-	// cache big enough that nothing is evicted: isolates the miss/insert race
-	resetFileCacheGlobals(t, chunk, nChunks*2, nChunks*2, nChunks*2)
+	resetFileCacheGlobals(t, chunk, minChunks, maxChunksCap, perFile)
 
 	srv := fakeS3(t, size)
 	fs := &Goofys{bucket: "bucket", flags: &FlagStorage{}}
@@ -79,16 +106,19 @@ func TestFileCacheConcurrentHandlesSameFile(t *testing.T) {
 			fh, _ := inode.OpenFile()
 			defer fh.Release()
 			buf := make([]byte, 4096)
-			for off := int64(0); off < int64(size); off += int64(len(buf)) {
-				n, err := fh.ReadFile(off, buf)
-				if err != nil {
-					errs <- fmt.Errorf("read at %d: %v", off, err)
-					return
-				}
-				for i := 0; i < n; i++ {
-					if buf[i] != byte((uint64(off)+uint64(i))%251) {
-						errs <- fmt.Errorf("bad byte at %d", off+int64(i))
+			// h+1 passes: handles release at different times
+			for pass := 0; pass <= h; pass++ {
+				for off := int64(0); off < int64(size); off += int64(len(buf)) {
+					n, err := fh.ReadFile(off, buf)
+					if err != nil {
+						errs <- fmt.Errorf("read at %d: %v", off, err)
 						return
+					}
+					for i := 0; i < n; i++ {
+						if buf[i] != byte((uint64(off)+uint64(i))%251) {
+							errs <- fmt.Errorf("bad byte at %d", off+int64(i))
+							return
+						}
 					}
 				}
 			}
