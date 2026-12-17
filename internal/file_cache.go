@@ -30,8 +30,10 @@ var RcDownloadRetries = uint32(5)
 
 // cacheMu guards buffers, lru, maxChunks and desiredMaxChunks, which are shared
 // by all file handles. Hold it only for map/list bookkeeping: never across
-// freeBuffer (waits for an in-flight download), S3 I/O or logging.
-var cacheMu sync.Mutex
+// freeBuffer (waits for an in-flight download), S3 I/O or logging. Cache hits
+// only take the read lock: recency is tracked with S3ReadBuffer.referenced
+// (CLOCK / second chance) instead of reordering lru on every access.
+var cacheMu sync.RWMutex
 
 var buffers map[string]*S3ReadBuffer
 var lru *list.List
@@ -86,11 +88,7 @@ func (cache *FileCache) Release() {
 	cacheMu.Lock()
 	changeDesiredMaxChunks(-RcChunksPerFile)
 	for len(buffers) > int(maxChunks) {
-		elem := lru.Back()
-		if elem == nil {
-			break
-		}
-		buff := elem.Value.(*S3ReadBuffer)
+		buff := lruVictim()
 		removeBuffer(buff)
 		evicted = append(evicted, buff)
 	}
@@ -214,29 +212,48 @@ func (cache *FileCache) read(offset uint64, buff []byte) (read uint64, err error
 	return nread, nil
 }
 
-// pushToLru marks buffer as most recently used. A buffer that was evicted in
-// the meantime is not re-added: its memory has been handed to another chunk.
+// pushToLru marks buffer as recently used; lock-free. A buffer evicted in the
+// meantime is not re-added: its memory has been handed to another chunk.
 func (cache *FileCache) pushToLru(buffer *S3ReadBuffer) {
-	cacheMu.Lock()
-	if buffers[buffer.key] == buffer {
-		lru.MoveToFront(buffer.lruElem)
+	if !buffer.referenced.Load() {
+		buffer.referenced.Store(true)
 	}
-	cacheMu.Unlock()
+}
+
+// lruVictim picks the buffer to evict: from the back of lru, giving referenced
+// buffers a second chance (clear the bit, move to front). Requires cacheMu.
+func lruVictim() *S3ReadBuffer {
+	for i := lru.Len(); ; i-- {
+		b := lru.Back().Value.(*S3ReadBuffer)
+		if i <= 0 || !b.referenced.Swap(false) {
+			return b
+		}
+		lru.MoveToFront(b.lruElem)
+	}
 }
 
 func (cache *FileCache) getBuffer(idx s3BufferIdx) (buffer *S3ReadBuffer, hit bool, err error) {
 	key := idx.String()
 
-	cacheMu.Lock()
-	if b, ok := buffers[key]; ok {
-		cacheMu.Unlock()
+	cacheMu.RLock()
+	b, ok := buffers[key]
+	cacheMu.RUnlock()
+	if !ok {
+		cacheMu.Lock()
+		b, ok = buffers[key] // re-check: another handle may have loaded it
+		if ok {
+			cacheMu.Unlock()
+		}
+	}
+	if ok {
 		<-b.ready
 		return b, true, nil
 	}
+	// Miss: cacheMu is held (write) from here until the placeholder is published.
 	lruLen := lru.Len()
 	var victim *S3ReadBuffer
 	if lruLen == int(maxChunks) {
-		victim = lru.Back().Value.(*S3ReadBuffer)
+		victim = lruVictim()
 		removeBuffer(victim)
 	} else if lruLen > int(maxChunks) {
 		cacheMu.Unlock()
@@ -278,6 +295,8 @@ type S3ReadBuffer struct {
 	key     string        // idx.String(), immutable; the buffers map key
 	lruElem *list.Element // guarded by cacheMu
 	ready   chan struct{} // closed once Init has run
+
+	referenced atomic.Bool // accessed since last considered for eviction
 
 	s3     *s3.Client
 	offset uint64

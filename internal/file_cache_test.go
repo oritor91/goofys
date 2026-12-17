@@ -13,7 +13,7 @@ import (
 )
 
 // fakeS3 serves ranged GETs of an object whose byte i is byte(i % 251).
-func fakeS3(t *testing.T, size uint64) *httptest.Server {
+func fakeS3(t testing.TB, size uint64) *httptest.Server {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var start, end uint64
 		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
@@ -36,7 +36,7 @@ func fakeS3(t *testing.T, size uint64) *httptest.Server {
 	return srv
 }
 
-func resetFileCacheGlobals(t *testing.T, chunkSize, minChunks, maxChunksCap, perFile uint32) {
+func resetFileCacheGlobals(t testing.TB, chunkSize, minChunks, maxChunksCap, perFile uint32) {
 	oldSize, oldMin, oldMax, oldPer, oldAhead := RcChunkSize, RcMinChunks, RcMaxChunks, RcChunksPerFile, RcReadAheadCount
 	RcChunkSize, RcMinChunks, RcMaxChunks, RcChunksPerFile, RcReadAheadCount = chunkSize, minChunks, maxChunksCap, perFile, 1
 	clearFileCache()
