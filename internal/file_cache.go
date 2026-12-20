@@ -28,6 +28,13 @@ var RcChunkSize = uint32(4 * 1024 * 1024)
 var RcReadAheadCount = uint32(1)
 var RcDownloadRetries = uint32(5)
 
+// cacheMu guards buffers, lru, maxChunks and desiredMaxChunks, which are shared
+// by all file handles. Hold it only for map/list bookkeeping: never across
+// freeBuffer (waits for an in-flight download), S3 I/O or logging. Cache hits
+// only take the read lock: recency is tracked with S3ReadBuffer.referenced
+// (CLOCK / second chance) instead of reordering lru on every access.
+var cacheMu sync.RWMutex
+
 var buffers map[string]*S3ReadBuffer
 var lru *list.List
 
@@ -44,6 +51,7 @@ func init() {
 	lru = list.New()
 }
 
+// changeDesiredMaxChunks requires cacheMu.
 func changeDesiredMaxChunks(delta uint32) {
 	desiredMaxChunks += delta
 	maxChunks = MaxUInt32(MinUInt32(desiredMaxChunks, RcMaxChunks), RcMinChunks)
@@ -62,31 +70,39 @@ func NewFileCache(fh *FileHandle, reporter *metricReporter) *FileCache {
 	fc.fh = fh
 	fc.reporter = reporter
 
+	cacheMu.Lock()
 	changeDesiredMaxChunks(RcMaxChunks)
+	cacheMu.Unlock()
 	return &fc
 }
 
-func releaseBuffer(buff *S3ReadBuffer) []byte {
-	res := buff.freeBuffer()
+// removeBuffer drops buff from the cache index. Requires cacheMu; the caller
+// must call freeBuffer after unlocking.
+func removeBuffer(buff *S3ReadBuffer) {
 	lru.Remove(buff.lruElem)
-	delete(buffers, buff.idx.String())
-	return res
+	delete(buffers, buff.key)
 }
 
 func (cache *FileCache) Release() {
+	var evicted []*S3ReadBuffer
+	cacheMu.Lock()
 	changeDesiredMaxChunks(-RcChunksPerFile)
 	for len(buffers) > int(maxChunks) {
-		elem := lru.Back()
-		if elem == nil {
-			break
-		}
-		buff := elem.Value.(*S3ReadBuffer)
-		releaseBuffer(buff)
+		buff := lruVictim()
+		removeBuffer(buff)
+		evicted = append(evicted, buff)
+	}
+	curMaxChunks, lruLen, mapLen := maxChunks, lru.Len(), len(buffers)
+	cacheMu.Unlock()
+
+	for _, buff := range evicted {
+		<-buff.ready
+		buff.freeBuffer()
 	}
 	template := "Closing file cache for %s. Total read from s3: %d, total returned to OS: %d"
 	s3down := atomic.LoadUint64(&cache.downloadedFromS3)
 	fuseLog.Infof(template, *cache.fh.inode.FullName(), s3down, cache.returnedToOs)
-	fuseLog.Infof("Current maxChunks: %d, lru len: %d, map size %d", maxChunks, lru.Len(), len(buffers))
+	fuseLog.Infof("Current maxChunks: %d, lru len: %d, map size %d", curMaxChunks, lruLen, mapLen)
 }
 
 func GetSize(fh *FileHandle) uint64 {
@@ -196,41 +212,72 @@ func (cache *FileCache) read(offset uint64, buff []byte) (read uint64, err error
 	return nread, nil
 }
 
+// pushToLru marks buffer as recently used; lock-free. A buffer evicted in the
+// meantime is not re-added: its memory has been handed to another chunk.
 func (cache *FileCache) pushToLru(buffer *S3ReadBuffer) {
-	idx := buffer.idx.String()
-	_, ok := buffers[idx]
-	if !ok {
-		fuseLog.Debug("Added to lru ", cache.fh.inode.Id, idx, lru.Len())
-		elem := lru.PushFront(buffer)
-		buffer.lruElem = elem
-		buffers[idx] = buffer
-	} else {
-		lru.MoveToFront(buffer.lruElem)
+	if !buffer.referenced.Load() {
+		buffer.referenced.Store(true)
+	}
+}
+
+// lruVictim picks the buffer to evict: from the back of lru, giving referenced
+// buffers a second chance (clear the bit, move to front). Requires cacheMu.
+func lruVictim() *S3ReadBuffer {
+	for i := lru.Len(); ; i-- {
+		b := lru.Back().Value.(*S3ReadBuffer)
+		if i <= 0 || !b.referenced.Swap(false) {
+			return b
+		}
+		lru.MoveToFront(b.lruElem)
 	}
 }
 
 func (cache *FileCache) getBuffer(idx s3BufferIdx) (buffer *S3ReadBuffer, hit bool, err error) {
-	b, ok := buffers[idx.String()]
+	key := idx.String()
+
+	cacheMu.RLock()
+	b, ok := buffers[key]
+	cacheMu.RUnlock()
+	if !ok {
+		cacheMu.Lock()
+		b, ok = buffers[key] // re-check: another handle may have loaded it
+		if ok {
+			cacheMu.Unlock()
+		}
+	}
 	if ok {
+		<-b.ready
 		return b, true, nil
 	}
-
-	var buf []byte
-	fuseLog.Debug("Lru size ", cache.fh.inode.Id, lru.Len())
-	if lru.Len() == int(maxChunks) {
-		elem := lru.Back()
-		b := elem.Value.(*S3ReadBuffer)
-		buf = releaseBuffer(b)
-	} else if lru.Len() > int(maxChunks) {
+	// Miss: cacheMu is held (write) from here until the placeholder is published.
+	lruLen := lru.Len()
+	var victim *S3ReadBuffer
+	if lruLen == int(maxChunks) {
+		victim = lruVictim()
+		removeBuffer(victim)
+	} else if lruLen > int(maxChunks) {
+		cacheMu.Unlock()
 		panic("did not expect more chunks than allowed.")
 	}
+	// Publish a placeholder so concurrent misses on this chunk (from any file
+	// handle) wait on ready instead of creating a second buffer for it.
+	buffer = &S3ReadBuffer{key: key, ready: make(chan struct{})}
+	buffer.lruElem = lru.PushFront(buffer)
+	buffers[key] = buffer
+	cacheMu.Unlock()
 
+	fuseLog.Debug("Lru size ", cache.fh.inode.Id, lruLen)
+	var buf []byte
+	if victim != nil {
+		<-victim.ready
+		buf = victim.freeBuffer()
+	}
 	if buf == nil {
 		buf = make([]byte, RcChunkSize)
 	}
-	buffer = S3ReadBuffer{}.Init(cache, idx.offset, buf)
+	buffer.Init(cache, idx.offset, buf)
+	close(buffer.ready)
 	fuseLog.Debug("Init buffer ", cache.fh.inode.Id, buffer.idx, buffer.offset, RcChunkSize)
-	cache.pushToLru(buffer)
 	return buffer, false, nil
 }
 
@@ -245,7 +292,11 @@ func (idx s3BufferIdx) String() string {
 
 type S3ReadBuffer struct {
 	idx     s3BufferIdx
-	lruElem *list.Element
+	key     string        // idx.String(), immutable; the buffers map key
+	lruElem *list.Element // guarded by cacheMu
+	ready   chan struct{} // closed once Init has run
+
+	referenced atomic.Bool // accessed since last considered for eviction
 
 	s3     *s3.Client
 	offset uint64
@@ -258,10 +309,10 @@ type S3ReadBuffer struct {
 	lock        sync.Mutex
 	abort       bool
 	downloadErr error
-	readPending bool
+	readPending atomic.Bool
 }
 
-func (b S3ReadBuffer) Init(fc *FileCache, offset uint64, buf []byte) *S3ReadBuffer {
+func (b *S3ReadBuffer) Init(fc *FileCache, offset uint64, buf []byte) *S3ReadBuffer {
 	fs := fc.fh.inode.fs
 	b.s3 = fs.s3
 	b.read = 0
@@ -278,7 +329,7 @@ func (b S3ReadBuffer) Init(fc *FileCache, offset uint64, buf []byte) *S3ReadBuff
 	b.idx.fc = fc
 
 	go b.download()
-	return &b
+	return b
 }
 
 func (b *S3ReadBuffer) freeBuffer() []byte {
@@ -342,7 +393,7 @@ func (b *S3ReadBuffer) tryDownload() (err error, retry bool) {
 			return err, true
 		}
 
-		if !b.readPending {
+		if !b.readPending.Load() {
 			b.lock.Unlock()
 			runtime.Gosched()
 			b.lock.Lock()
@@ -389,7 +440,7 @@ func (b *S3ReadBuffer) download() {
 }
 
 func (b *S3ReadBuffer) Read(offset int, p []byte) (n int, err error) {
-	b.readPending = true
+	b.readPending.Store(true)
 	wantToRead := len(p)
 	if b.size-offset < wantToRead {
 		fuseLog.Debugf("Changing want. old: %d, new %d\n", wantToRead, b.size)
